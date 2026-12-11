@@ -18,10 +18,11 @@ import re
 import shutil
 import sys
 import time
+from http.client import HTTPException
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, unquote, urlsplit
-from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 API_BASE = "https://api.legacygames.com"
 OLD_COLUMNS = ["title", "source", "game_id", "product_id", "installer_uuid",
@@ -31,6 +32,15 @@ COLUMNS = OLD_COLUMNS + ["md5", "cdn_etag", "cdn_bytes", "verification_status"]
 MD5_ETAG = re.compile(r"[0-9a-fA-F]{32}\Z")
 SHA256_HEX = re.compile(r"[0-9a-fA-F]{64}\Z")
 CHUNK_SIZE = 1024 * 1024
+
+
+class NoRedirectHandler(HTTPRedirectHandler):
+    """Refuse API redirects so the custom usertoken header cannot leak."""
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+API_OPENER = build_opener(NoRedirectHandler())
 
 
 def api_get(endpoint, auth, params=None):
@@ -45,12 +55,14 @@ def api_get(endpoint, auth, params=None):
         "User-Agent": "LegacyGamesPersonalBackup/1.0",
     })
     try:
-        with urlopen(request, timeout=40) as response:
+        with API_OPENER.open(request, timeout=40) as response:
             return json.load(response)
     except HTTPError as exc:
-        raise RuntimeError(f"Legacy Games API returned HTTP {exc.code} for {endpoint}") from exc
-    except URLError as exc:
-        raise RuntimeError(f"Cannot reach Legacy Games API ({endpoint})") from exc
+        code = exc.code
+        exc.close()
+        raise RuntimeError(f"Legacy Games API returned HTTP {code} for {endpoint}") from None
+    except (URLError, HTTPException, TimeoutError, OSError):
+        raise RuntimeError(f"Cannot reach Legacy Games API ({endpoint})") from None
 
 
 def items(value):
@@ -144,11 +156,13 @@ def resolve_links(games, auth, delay):
                 if not game["installer_uuid"]:
                     raise ValueError("Missing installer_uuid in giveaway catalog")
                 resp = api_get("/products/giveawaydownload", auth, {"installerUuid": game["installer_uuid"]})
-            else:
-                if not game["game_id"] or not game["product_id"]:
-                    raise ValueError("Missing product ID or game ID")
+            elif game["game_id"] and game["product_id"]:
                 resp = api_get("/products/download", auth, {
                     "productId": game["product_id"], "gameId": game["game_id"]})
+            elif game["installer_uuid"]:
+                resp = api_get("/products/giveawaydownload", auth, {"installerUuid": game["installer_uuid"]})
+            else:
+                raise ValueError("Missing product ID/game ID and installer_uuid")
             data = resp.get("data") if isinstance(resp, dict) else None
             url = data.get("file") if isinstance(data, dict) else None
             if not isinstance(url, str) or not url:
@@ -301,7 +315,16 @@ class HeadRedirectHandler(HTTPRedirectHandler):
             "User-Agent": "LegacyGamesPersonalBackup/1.2", "Accept-Encoding": "identity"})
 
 
+class HttpsGetRedirectHandler(HTTPRedirectHandler):
+    """Follow HTTPS redirects only; block HTTPS-to-HTTP downgrades."""
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not https_url(newurl):
+            return None
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 HEAD_OPENER = build_opener(HeadRedirectHandler())
+GET_OPENER = build_opener(HttpsGetRedirectHandler())
 
 
 def get_cdn_head(url):
@@ -331,7 +354,7 @@ def get_cdn_head(url):
         code = exc.code
         exc.close()
         return "", None, f"CDN HEAD returned HTTP {code}"
-    except (URLError, OSError, TimeoutError, ValueError):
+    except (URLError, HTTPException, OSError, TimeoutError, ValueError):
         # Never print a network exception: it may contain private URL query tokens.
         return "", None, "CDN HEAD unavailable"
 
@@ -502,7 +525,7 @@ def download_one(row, directory, *, local_only=False):
             elif old_metadata.get("last_modified"):
                 headers["If-Range"] = old_metadata["last_modified"]
         try:
-            response = urlopen(Request(url, headers=headers), timeout=60)
+            response = GET_OPENER.open(Request(url, headers=headers), timeout=60)
         except HTTPError as exc:
             if exc.code == 416 and offset:
                 content_range = exc.headers.get("Content-Range", "")
@@ -523,8 +546,8 @@ def download_one(row, directory, *, local_only=False):
             code = exc.code
             exc.close()
             raise RuntimeError(f"Download returned HTTP {code}") from None
-        except (URLError, TimeoutError, OSError) as exc:
-            raise RuntimeError("Installer download network error (URL omitted)") from exc
+        except (URLError, HTTPException, TimeoutError, OSError):
+            raise RuntimeError("Installer download network error (URL omitted)") from None
         with response:
             status = getattr(response, "status", None) or response.getcode()
             if status not in (200, 206):
@@ -581,7 +604,12 @@ def download_one(row, directory, *, local_only=False):
                 meter.update(current, force=True)
                 with partial.open("ab" if resumable else "wb") as output:
                     while True:
-                        chunk = response.read(CHUNK_SIZE)
+                        try:
+                            chunk = response.read(CHUNK_SIZE)
+                        except (HTTPException, URLError, TimeoutError, OSError):
+                            # Network read only; local write errors keep their own message.
+                            raise RuntimeError(
+                                "Installer download interrupted (URL omitted); .part retained") from None
                         if not chunk:
                             break
                         output.write(chunk)
@@ -652,6 +680,7 @@ def main(argv=None):
                 return 1
             old = read_saved_links(out) if (out / "legacygames_links.csv").is_file() else []
             rows = merge_prior_verification(resolve_links(games, auth, args.delay), old)
+            del auth
             write_exports(rows, out)
             good = sum(bool(r["download_url"]) for r in rows)
             print(f"Saved {good}/{len(rows)} installer URLs to {out / 'legacygames_urls.txt'}")
@@ -674,7 +703,7 @@ def main(argv=None):
                     write_exports(rows, out)
                     print("\nStopped. Partial files retained; use --resume.", file=sys.stderr)
                     return 130
-                except (HTTPError, URLError, OSError, RuntimeError, ValueError, TimeoutError) as exc:
+                except (HTTPError, URLError, HTTPException, OSError, RuntimeError, ValueError, TimeoutError) as exc:
                     row["status"] = "download failed"
                     # All intentional errors avoid printing sensitive download URLs.
                     if not row.get("error"):
@@ -694,7 +723,7 @@ def main(argv=None):
     except KeyboardInterrupt:
         print("\nInterrupted. Rerun to continue.", file=sys.stderr)
         return 130
-    except (RuntimeError, ValueError, HTTPError, URLError, OSError, TimeoutError) as exc:
+    except (RuntimeError, ValueError, HTTPError, URLError, HTTPException, OSError, TimeoutError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
 

@@ -145,7 +145,7 @@ class IntegrityTests(unittest.TestCase):
     def test_download_verified_before_promoting_partial(self):
         row = row_for()
         headers = {"Content-Length": str(len(DATA)), "ETag": ETAG, "Content-Type": "application/x-msdownload"}
-        with patch.object(backup, "urlopen", return_value=FakeResponse(DATA, headers=headers)):
+        with patch.object(backup.GET_OPENER, "open", return_value=FakeResponse(DATA, headers=headers)):
             backup.download_one(row, self.installers)
         self.assertEqual(row["verification_status"], "VERIFIED_MD5_ETAG")
         self.assertEqual(row["sha256"], SHA)
@@ -155,7 +155,7 @@ class IntegrityTests(unittest.TestCase):
     def test_download_mismatch_keeps_partial(self):
         row = row_for()
         headers = {"Content-Length": str(len(DATA)), "ETag": '"' + ('0' * 32) + '"'}
-        with patch.object(backup, "urlopen", return_value=FakeResponse(DATA, headers=headers)):
+        with patch.object(backup.GET_OPENER, "open", return_value=FakeResponse(DATA, headers=headers)):
             with self.assertRaisesRegex(RuntimeError, "failed integrity validation"):
                 backup.download_one(row, self.installers)
         self.assertEqual(row["verification_status"], "MISMATCH")
@@ -173,7 +173,8 @@ class IntegrityTests(unittest.TestCase):
         rest = DATA[half:]
         headers = {"Content-Length": str(len(rest)), "Content-Range":
                    f"bytes {half}-{len(DATA)-1}/{len(DATA)}", "ETag": ETAG}
-        with patch.object(backup, "urlopen", return_value=FakeResponse(rest, status=206, headers=headers)) as send:
+        with patch.object(backup.GET_OPENER, "open",
+                          return_value=FakeResponse(rest, status=206, headers=headers)) as send:
             backup.download_one(row, self.installers)
         self.assertEqual(row["verification_status"], "VERIFIED_MD5_ETAG")
         self.assertEqual(row["status"], "downloaded (resumed)")
@@ -186,11 +187,66 @@ class IntegrityTests(unittest.TestCase):
         row = row_for()
         row["sha256"] = "0" * 64
         with patch.object(backup, "get_cdn_head", return_value=(ETAG, len(DATA), "")):
-            with patch.object(backup, "urlopen", side_effect=AssertionError("no download")):
+            with patch.object(backup.GET_OPENER, "open", side_effect=AssertionError("no download")):
                 backup.download_one(row, self.installers)
         self.assertEqual((self.installers / "test.exe").read_bytes(), DATA)
         self.assertEqual(row["status"], "integrity mismatch")
         self.assertEqual(row["sha256"], "0" * 64)
+
+    def test_interrupted_read_keeps_partial_and_hides_url(self):
+        class DroppedResponse(FakeResponse):
+            def read(self, size=-1):
+                chunk = super().read(4)
+                if not chunk:
+                    raise backup.HTTPException("connection dropped " + URL)
+                return chunk
+
+        row = row_for()
+        headers = {"Content-Length": str(len(DATA)), "ETag": ETAG}
+        with patch.object(backup.GET_OPENER, "open", return_value=DroppedResponse(DATA[:8], headers=headers)):
+            with self.assertRaises(RuntimeError) as caught:
+                backup.download_one(row, self.installers)
+        self.assertIn("interrupted", str(caught.exception))
+        self.assertNotIn("cdn.legacygames.com", str(caught.exception))
+        self.assertFalse((self.installers / "test.exe").exists())
+        self.assertEqual((self.installers / "test.exe.part").read_bytes(), DATA[:8])
+
+    def test_local_write_error_is_not_reported_as_network_interruption(self):
+        class FullDisk(io.BytesIO):
+            def write(self, data):
+                raise OSError(28, "No space left on device")
+
+        real_open = backup.Path.open
+
+        def open_on_full_disk(path, mode="r", *args, **kwargs):
+            if mode == "wb":
+                return FullDisk()
+            return real_open(path, mode, *args, **kwargs)
+
+        row = row_for()
+        headers = {"Content-Length": str(len(DATA)), "ETag": ETAG}
+        with patch.object(backup.GET_OPENER, "open", return_value=FakeResponse(DATA, headers=headers)):
+            with patch.object(backup.Path, "open", open_on_full_disk):
+                with self.assertRaises(OSError) as caught:
+                    backup.download_one(row, self.installers)
+        self.assertNotIsInstance(caught.exception, RuntimeError)
+        self.assertEqual(caught.exception.errno, 28)
+
+    def test_api_refuses_redirects_so_credentials_cannot_be_forwarded(self):
+        request = backup.Request(backup.API_BASE + "/users/login", headers={"usertoken": "Basic x"})
+        handler = backup.NoRedirectHandler()
+        for target in ("https://elsewhere.example/users/login", backup.API_BASE + "/v2/users/login"):
+            self.assertIsNone(handler.redirect_request(request, None, 302, "Found", {}, target))
+
+    def test_download_redirects_must_stay_on_https(self):
+        request = backup.Request(URL, headers={"Range": "bytes=5-"})
+        handler = backup.HttpsGetRedirectHandler()
+        self.assertIsNone(handler.redirect_request(
+            request, None, 302, "Found", {}, "http://cdn.legacygames.com/test.exe"))
+        followed = handler.redirect_request(
+            request, None, 302, "Found", {}, "https://cdn2.legacygames.com/test.exe")
+        self.assertEqual(followed.full_url, "https://cdn2.legacygames.com/test.exe")
+        self.assertEqual(followed.headers.get("Range"), "bytes=5-")
 
     def test_invalid_filename_never_reads_outside_installers(self):
         row = row_for()
